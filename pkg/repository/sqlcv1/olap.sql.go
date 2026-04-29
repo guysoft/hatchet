@@ -3420,7 +3420,11 @@ WITH tenants AS (
         e.dag_inserted_at
     FROM
         locked_events e
-), locked_dags AS (
+), locked_dags_hot AS (
+    -- Hot phase: most DAGs being status-updated are in non-terminal partitions
+    -- (QUEUED / RUNNING / EVICTED). Adding the status predicate lets the
+    -- planner prune partitions on ` + "`" + `readable_status` + "`" + ` (a partition key column),
+    -- reducing fan-out from 5 partitions per date to 3.
     SELECT
         d.id,
         d.inserted_at,
@@ -3431,6 +3435,7 @@ WITH tenants AS (
         v1_dags_olap d
     WHERE
         d.inserted_at >= $4::TIMESTAMPTZ
+        AND d.readable_status IN ('QUEUED', 'RUNNING', 'EVICTED')
         AND (d.inserted_at, d.id, d.tenant_id) IN (
             SELECT
                 dd.dag_inserted_at, dd.dag_id, dd.tenant_id
@@ -3440,6 +3445,44 @@ WITH tenants AS (
     ORDER BY
         d.inserted_at, d.id
     FOR UPDATE
+), locked_dags_cold AS (
+    -- Cold phase: replay / late-event path. If the DAG is not in any
+    -- non-terminal partition, look in the terminal partitions
+    -- (COMPLETED / FAILED / CANCELLED). Same partition-pruning win
+    -- (5 -> 3 per date) but only for the rare duplicate-write events handled
+    -- by the ` + "`" + `already_in_target_partition` + "`" + ` CTE further down.
+    SELECT
+        d.id,
+        d.inserted_at,
+        d.readable_status,
+        d.tenant_id,
+        d.total_tasks
+    FROM
+        v1_dags_olap d
+    WHERE
+        d.inserted_at >= $4::TIMESTAMPTZ
+        AND d.readable_status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+        AND (d.inserted_at, d.id, d.tenant_id) IN (
+            SELECT
+                dd.dag_inserted_at, dd.dag_id, dd.tenant_id
+            FROM
+                distinct_dags dd
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM locked_dags_hot h
+            WHERE (h.inserted_at, h.id, h.tenant_id) = (d.inserted_at, d.id, d.tenant_id)
+        )
+    ORDER BY
+        d.inserted_at, d.id
+    FOR UPDATE
+), locked_dags AS (
+    -- Combine hot + cold phases. Downstream CTEs (relevant_tasks,
+    -- dag_task_counts, already_in_target_partition, etc.) are unchanged and
+    -- continue to enforce the dedup invariants for duplicate writes that
+    -- cross partitions.
+    SELECT id, inserted_at, readable_status, tenant_id, total_tasks FROM locked_dags_hot
+    UNION ALL
+    SELECT id, inserted_at, readable_status, tenant_id, total_tasks FROM locked_dags_cold
 ), relevant_tasks AS (
     SELECT
         t.tenant_id,
@@ -3747,7 +3790,11 @@ WITH tenants AS (
         worker_id IS NOT NULL
     GROUP BY
         tenant_id, task_id, task_inserted_at, retry_count
-), distinct_tasks_to_lock AS (
+), distinct_tasks_to_lock_hot AS (
+    -- Hot phase: the common case is that a task being status-updated is in a
+    -- non-terminal partition (QUEUED / RUNNING / EVICTED). Adding the status
+    -- predicate lets the planner prune partitions on ` + "`" + `readable_status` + "`" + ` (a
+    -- partition key column), reducing fan-out from 5 partitions per date to 3.
     SELECT DISTINCT ON (t.tenant_id, t.id, t.inserted_at)
         t.tenant_id,
         t.id,
@@ -3762,8 +3809,44 @@ WITH tenants AS (
             (t.tenant_id, t.id, t.inserted_at) = (e.tenant_id, e.task_id, e.task_inserted_at)
     WHERE
         t.inserted_at >= $4::TIMESTAMPTZ
+        AND t.readable_status IN ('QUEUED', 'RUNNING', 'EVICTED')
     ORDER BY
         t.tenant_id, t.id, t.inserted_at, t.readable_status
+), distinct_tasks_to_lock_cold AS (
+    -- Cold phase: the duplicate / replay path. If the task is not in any
+    -- non-terminal partition, look in the terminal partitions
+    -- (COMPLETED / FAILED / CANCELLED). This still fans out, but only to
+    -- 3 partitions per date instead of 5, AND only for the (rare) events
+    -- whose task is already terminal — typically the late / duplicate writes
+    -- handled by the ` + "`" + `already_in_target_partition` + "`" + ` CTE below.
+    SELECT DISTINCT ON (t.tenant_id, t.id, t.inserted_at)
+        t.tenant_id,
+        t.id,
+        t.inserted_at,
+        t.readable_status,
+        e.retry_count,
+        e.max_readable_status
+    FROM
+        v1_tasks_olap t
+    JOIN
+        updatable_events e ON
+            (t.tenant_id, t.id, t.inserted_at) = (e.tenant_id, e.task_id, e.task_inserted_at)
+    WHERE
+        t.inserted_at >= $4::TIMESTAMPTZ
+        AND t.readable_status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+        AND NOT EXISTS (
+            SELECT 1 FROM distinct_tasks_to_lock_hot h
+            WHERE (h.tenant_id, h.id, h.inserted_at) = (e.tenant_id, e.task_id, e.task_inserted_at)
+        )
+    ORDER BY
+        t.tenant_id, t.id, t.inserted_at, t.readable_status
+), distinct_tasks_to_lock AS (
+    -- Combine hot + cold phases. Downstream CTEs (locked_tasks,
+    -- already_in_target_partition, etc.) are unchanged and continue to enforce
+    -- the dedup invariants for duplicate writes that cross partitions.
+    SELECT tenant_id, id, inserted_at, readable_status, retry_count, max_readable_status FROM distinct_tasks_to_lock_hot
+    UNION ALL
+    SELECT tenant_id, id, inserted_at, readable_status, retry_count, max_readable_status FROM distinct_tasks_to_lock_cold
 ), locked_tasks AS (
     SELECT
         dt.tenant_id, dt.id, dt.inserted_at, dt.readable_status, dt.retry_count, dt.max_readable_status
